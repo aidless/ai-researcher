@@ -54,8 +54,26 @@ def build_manifest(artifacts_dir, environment: dict = None) -> dict:
             "sha256": digest}
 
 
-def collect_environment() -> dict:
-    """Best-effort snapshot of what would affect recomputation."""
+_ENV_CACHE: dict | None = None
+
+
+def collect_environment(refresh: bool = False) -> dict:
+    """Best-effort snapshot of what would affect recomputation.
+
+    Memoized per process. The snapshot costs ~55 ms (one ``ollama show``
+    subprocess plus two ``importlib.metadata`` scans), and verification asks for
+    it once per round: the CI sweep (`scripts/verify_all.py`) spent ~1.57 s
+    spawning 34 identical subprocesses whose answer cannot change mid-process.
+    ``refresh=True`` re-probes when a caller genuinely needs a new snapshot; the
+    returned dict is a copy, so callers cannot poison the cache.
+    """
+    global _ENV_CACHE
+    if _ENV_CACHE is None or refresh:
+        _ENV_CACHE = _collect_environment()
+    return dict(_ENV_CACHE)
+
+
+def _collect_environment() -> dict:
     env = {}
     import subprocess
     try:
@@ -121,7 +139,17 @@ def verify_round(artifacts_dir, bundle: dict, envelope: dict,
             base64.b64decode(envelope["signature"]), _canonical(p))
     except Exception as e:
         return {"valid": False, "reason": f"bad signature: {type(e).__name__}"}
-    if datetime.fromisoformat(p["expires_at"]) <= datetime.now(timezone.utc):
+    # A verdict, never an exception: sign_round() takes expires_at as a caller string
+    # and never validates it, so a naive ("2027-01-01T00:00:00", no offset) or absent
+    # value used to raise TypeError straight out of verify_round -- "can't compare
+    # offset-naive and offset-aware datetimes" -- instead of returning valid=False.
+    try:
+        expires = datetime.fromisoformat(p["expires_at"])
+    except (KeyError, TypeError, ValueError):
+        return {"valid": False, "reason": "unparseable expires_at"}
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    if expires <= datetime.now(timezone.utc):
         return {"valid": False, "reason": "expired"}
     drift = _environment_drift(bundle.get("manifest", {}).get("environment", {}))
     if drift:

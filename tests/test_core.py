@@ -1,4 +1,9 @@
-import sys; sys.path.insert(0, 'src')
+import pathlib
+import sys
+# Absolute, not 'src': a cwd-relative insert only worked when another test module
+# happened to run first and put the absolute src/ on sys.path. Running this file
+# alone from any other directory raised ModuleNotFoundError.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 from ai_researcher.envelope import Envelope, KillRow
 from ai_researcher import evidence as EV
 
