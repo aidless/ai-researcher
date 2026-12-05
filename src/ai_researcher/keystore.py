@@ -144,6 +144,61 @@ def sign_with_root(artifacts_dir, root_dir=None, round_id: str = "r01",
     return EV.sign_round(artifacts_dir, priv, signer, round_id, expires_at)
 
 
+def verify_chain(root_dir=None) -> dict:
+    """Recompute the registry's hash chain line by line.
+
+    ``register`` writes ``prev_line_sha256 = sha256(previous line)``, but until
+    2026-12-04 nothing ever read that field: a forked or hand-edited registry
+    verified exactly like an intact one (16 concurrent ``register()`` calls
+    reproduced a fork while ``verify_run`` stayed silent). A chain nobody checks
+    is a decoration, so this check exists and fails loudly.
+
+    Reports, in file order:
+      * ``breaks`` -- line k whose ``prev_line_sha256`` does not equal
+        sha256(line k-1) (the first line must carry ``""``);
+      * ``duplicates`` -- bundle_ids registered more than once, the visible
+        symptom of two writers appending at the same time.
+
+    An absent registry is NOT an error here: ``register`` has not run yet, and
+    ``verify_run`` is the place that decides what absence means for a bundle.
+    """
+    root_dir = pathlib.Path(root_dir) if root_dir else default_root_dir()
+    f = root_dir / REGISTRY
+    if not f.exists():
+        return {"valid": True, "lines": 0, "breaks": [], "duplicates": [],
+                "reason": "no registry yet (nothing registered)"}
+    lines = [l for l in f.read_text(encoding="utf-8").splitlines() if l.strip()]
+    breaks, seen, dupes = [], {}, []
+    prev_hash = ""
+    for i, line in enumerate(lines):
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError as exc:
+            breaks.append({"line": i + 1, "detail": f"not JSON: {exc}"})
+            prev_hash = hashlib.sha256(line.encode()).hexdigest()
+            continue
+        got = rec.get("prev_line_sha256", "")
+        if got != prev_hash:
+            breaks.append({"line": i + 1,
+                           "detail": f"prev_line_sha256={got[:12] or '(missing)'} "
+                                     f"but previous line hashes to {prev_hash[:12] or '(none)'}"})
+        bid = rec.get("bundle_id", "")
+        if bid in seen:
+            dupes.append({"bundle_id": bid, "lines": [seen[bid], i + 1]})
+        else:
+            seen[bid] = i + 1
+        prev_hash = hashlib.sha256(line.encode()).hexdigest()
+    valid = not breaks and not dupes
+    if valid:
+        reason = f"chain intact over {len(lines)} line(s)"
+    else:
+        reason = "; ".join([f"line {b['line']}: {b['detail']}" for b in breaks]
+                           + [f"duplicate bundle_id {d['bundle_id']} on lines {d['lines']}"
+                              for d in dupes])
+    return {"valid": valid, "lines": len(lines), "breaks": breaks,
+            "duplicates": dupes, "reason": reason}
+
+
 def register(envl: dict, run_name: str, root_dir=None) -> dict:
     """Append one hash-chained line per bundle. Append-only by convention:
     a line is never edited, and verify treats absence as not-verified."""
@@ -156,11 +211,27 @@ def register(envl: dict, run_name: str, root_dir=None) -> dict:
         if lines:
             prev = hashlib.sha256(lines[-1].encode()).hexdigest()
     bid = envl["bundle"]["bundle_id"]
-    rec = {"bundle_id": bid, "sha256": envl["bundle"]["sha256"], "run": run_name,
-           "registered_at": _now(), "prev_line_sha256": prev}
-    with f.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(rec, sort_keys=True) + "\n")
-    return rec
+    line = None
+    # 读尾行与追加之间必须原子：16 个进程同时 register() 会让两条记录携同一个
+    # prev（链分叉，见 verify_chain）。flock 只在本机生效，够用——registry 就在
+    # 本机；跨机场景本来也不该共享 registry。
+    with f.open("a+", encoding="utf-8") as fh:
+        try:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        except ImportError:                      # 非 POSIX 平台：退化成无锁
+            pass
+        fh.seek(0)
+        existing = [l for l in fh.read().splitlines() if l.strip()]
+        prev = hashlib.sha256(existing[-1].encode()).hexdigest() if existing else ""
+        rec = {"bundle_id": bid, "sha256": envl["bundle"]["sha256"], "run": run_name,
+               "registered_at": _now(), "prev_line_sha256": prev}
+        line = json.dumps(rec, sort_keys=True)
+        fh.seek(0, 2)
+        fh.write(line + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    return json.loads(line)
 
 
 def _rounds_of(run_dir: pathlib.Path) -> list:
@@ -176,13 +247,20 @@ def _rounds_of(run_dir: pathlib.Path) -> list:
 
 def verify_run(run_dir, root_dir=None) -> dict:
     root_dir = pathlib.Path(root_dir) if root_dir else default_root_dir()
+    # 链先验：registry 断链/重号意味着「登记过」这件事本身不可信，此时再看
+    # bundle 的签名只是给一个建立在坏底账上的结论。放在最前面是为了让它
+    # fail-closed，而不是等 all(rounds) 之后再顺手加一句。
+    chain = verify_chain(root_dir)
+    if not chain["valid"]:
+        return {"valid": False, "registry_chain": chain,
+                "reason": f"registry chain broken: {chain['reason']}", "rounds": []}
     rp = root_pub(root_dir)
     legacy = legacy_pubs(root_dir)
     reg = registered_ids(root_dir)
     rounds = _rounds_of(pathlib.Path(run_dir))
     if not rounds:
-        return {"valid": False, "reason": "no signed round found under this run dir",
-                "rounds": []}
+        return {"valid": False, "registry_chain": chain,
+                "reason": "no signed round found under this run dir", "rounds": []}
     results = []
     for rd in rounds:
         envl_file = rd / "envelope.json"
@@ -227,7 +305,7 @@ def verify_run(run_dir, root_dir=None) -> dict:
     bad = [r for r in results if not r["valid"]]
     reason = "all rounds verify under a pinned key" if valid else \
         "; ".join(f"{r['round']}: {r['reason']}" for r in bad)
-    return {"valid": valid, "reason": reason, "rounds": results}
+    return {"valid": valid, "registry_chain": chain, "reason": reason, "rounds": results}
 
 
 def main(argv=None):
@@ -237,6 +315,9 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init", help="create the root keypair (private half outside the repo)")
     sub.add_parser("where", help="print where each pinned file lives")
+    vc = sub.add_parser("verify-chain",
+                        help="recompute keys/registry.jsonl's hash chain (fails on forks/edits)")
+    vc.add_argument("--root", default=None)
     pl = sub.add_parser("pin-legacy",
                         help="allowlist the pre-trust-root per-run keys so history keeps verifying")
     pl.add_argument("runs_dir")
@@ -255,6 +336,11 @@ def main(argv=None):
             print(f"  {'present' if p.exists() else 'MISSING':8s} {p}")
         print(f"  private: {private_key_path(root)}")
         return 0
+    if args.cmd == "verify-chain":
+        res = verify_chain(args.root)
+        print(f"registry chain: {'OK' if res['valid'] else 'BROKEN'} "
+              f"({res['lines']} line(s)) -- {res['reason']}")
+        return 0 if res["valid"] else 1
     if args.cmd == "pin-legacy":
         runs = pathlib.Path(args.runs_dir)
         seen, added = set(), 0
