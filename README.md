@@ -44,7 +44,7 @@ keeps it.
 ## Quick start
 
 ```bash
-pip install cryptography   # only third-party dependency
+pip install -e .   # package + cryptography, its only third-party dependency
 export SILICONFLOW_API_KEY=<your OpenRouter key>   # named by the llm.py rule
 export REVIEW_MODEL=mistralai/mistral-large
 export LLM_API_URL=https://openrouter.ai/api/v1/chat/completions
