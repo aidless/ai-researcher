@@ -1,1 +1,2 @@
-cryptography>=51.0.1
+cryptography>=41; python_full_version < "3.9.2"
+cryptography>=51.0.1; python_full_version >= "3.9.2"
