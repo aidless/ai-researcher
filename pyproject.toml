@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=84.2.1"]
+requires = ["setuptools>=68; python_version < '3.10'", "setuptools>=84.2.1; python_version >= '3.10'"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -13,7 +13,7 @@ authors = [{name = "aidless"}]
 dependencies = ["cryptography>=41"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8; python_version < '3.10'", "pytest>=9.2.0; python_version >= '3.10'"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
