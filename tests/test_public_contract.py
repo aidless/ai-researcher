@@ -113,6 +113,19 @@ class FailureModes(unittest.TestCase):
 
 
 class OfflineFixture(unittest.TestCase):
+    def test_real_run_rejects_fixture_override(self):
+        from ai_researcher import loop
+
+        with mock.patch.dict(os.environ, {"AI_RESEARCHER_REVIEW_FIXTURE": "review.json"}):
+            with mock.patch.object(loop.Envelope, "load") as load:
+                load.return_value.validate.return_value = []
+                load.return_value.approved_by = "operator"
+                with mock.patch.object(loop, "_acquire_lock") as lock:
+                    with tempfile.TemporaryDirectory() as work:
+                        args = mock.Mock(envelope="example.json", workdir=work)
+                        self.assertEqual(loop.cmd_run(args), 1)
+                    lock.assert_not_called()
+
     def test_canned_review_does_not_call_the_network(self):
         from ai_researcher import two_seat as TS
 

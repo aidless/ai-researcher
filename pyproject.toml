@@ -1,14 +1,19 @@
+[build-system]
+requires = ["setuptools>=68; python_version < '3.10'", "setuptools>=84.2.1; python_version >= '3.10'"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "ai-researcher"
 version = "0.1.0"
-description = "Envelope-bounded research loop with a signed evidence chain. Not a discovery claim and not a published package."
+description = "Envelope-constrained autonomous research loop with two-seat review"
 readme = "README.md"
-requires-python = ">=3.10"
-license = { file = "LICENSE" }
-dependencies = ["cryptography>=41"]
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [{name = "aidless"}]
+dependencies = ["cryptography>=41; python_full_version < '3.9.2'", "cryptography>=51.0.1; python_full_version >= '3.9.2'"]
 
 [project.optional-dependencies]
-dev = ["pytest>=7"]
+dev = ["pytest>=8; python_version < '3.10'", "pytest>=9.2.0; python_version >= '3.10'"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

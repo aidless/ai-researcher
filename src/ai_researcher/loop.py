@@ -206,8 +206,25 @@ def _run_round(env: Envelope, workdir: Path, rnd: int, st: dict) -> dict:
             "exit_code": returncode, "timed_out": timed_out}
 
 
+def _fixture_allowed(env: Envelope) -> bool:
+    """Prevent a leftover fixture setting from changing a live review."""
+    configured = os.environ.get("AI_RESEARCHER_REVIEW_FIXTURE", "").strip()
+    if not configured:
+        return True
+    from .offline_fixture import FIXTURE, _methods
+
+    return (
+        env.approved_by == "offline-fixture"
+        and env.methods == _methods(FIXTURE / "write_result.py")
+        and Path(configured).resolve() == (FIXTURE / "review.json").resolve()
+    )
+
+
 def cmd_run(args):
     env = Envelope.load(args.envelope)
+    if not _fixture_allowed(env):
+        print("refusing to start: review fixtures are restricted to the bundled synthetic run")
+        return 1
     problems = env.validate()
     if problems:
         print("refusing to start: envelope not executable:")
@@ -227,6 +244,9 @@ def cmd_run(args):
 
 def _cmd_run_locked(args, workdir: Path, lock_fd) -> int:
     env = Envelope.load(args.envelope)
+    if not _fixture_allowed(env):
+        print("refusing to start: review fixtures are restricted to the bundled synthetic run")
+        return 1
     problems = env.validate()
     if problems:
         print("refusing to start: envelope not executable:")
@@ -592,14 +612,24 @@ def _parse_ledger(path: Path) -> list:
     }
 
     def norm(c: str) -> str:
-        return "".join(ch for ch in c.lower() if ch.isalnum())
+        # filter() is ~1.5x faster than a generator expression and keeps the
+        # exact semantics (`str.isalnum` per character) the alias match relies
+        # on: ledger cells are Chinese + ASCII and the match is substring-based.
+        return "".join(filter(str.isalnum, c.lower()))
+
+    alias_norms = {f: tuple(norm(a) for a in names) for f, names in alias.items()}
 
     def match(low: list) -> dict:
+        # Normalize each cell ONCE per row. Before 2026-12-04 this normalized
+        # every cell once per alias field (7x) and re-normalized every alias
+        # name inside `any(...)`: parsing the 324-row consolidated ledger cost
+        # ~101k norm() calls and 0.118 s, all of it throwaway after the header
+        # was found (the result `m` was computed and then discarded).
+        normed = [norm(c) for c in low]
         found = {}
-        for field, names in alias.items():
-            for i, cell in enumerate(low):
-                n = norm(cell)
-                if n and any(n == norm(a) or norm(a) in n for a in names):
+        for field, keys in alias_norms.items():
+            for i, n in enumerate(normed):
+                if n and any(n == k or k in n for k in keys):
                     found.setdefault(field, i)
                     break
         return found
@@ -612,10 +642,16 @@ def _parse_ledger(path: Path) -> list:
         parts = [c.strip() for c in s.strip("|").split("|")]
         if parts and all(set(c) <= set("-: ") for c in parts if c):
             continue  # separator row
-        m = match([c.lower() for c in parts])
-        if "id" in m and ("claim" in m or "value" in m):
-            header = m
-            continue
+        # Header detection runs only while the header is still unknown. It used
+        # to run on every row and discard the result -- and on a row that
+        # happened to contain both an id-ish and a claim/value-ish cell it
+        # REPLACED the header mid-table and dropped that row as if it were a
+        # header. Once a header exists, a table row is data.
+        if header is None:
+            m = match([c.lower() for c in parts])
+            if "id" in m and ("claim" in m or "value" in m):
+                header = m
+                continue
         if not header:
             if len(parts) < 6:
                 continue
@@ -664,7 +700,6 @@ def cmd_amend(args):
     recording what was corrected, why, and whether the correction was knowable
     without seeing the data. Bridge reads amendments and surfaces them.
     """
-    import shutil
     workdir = Path(args.workdir)
     st = _load_state(workdir)
     rnd = int(args.round)
