@@ -17,3 +17,7 @@ dev = ["pytest>=8; python_version < '3.10'", "pytest>=9.2.0; python_version >= '
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
